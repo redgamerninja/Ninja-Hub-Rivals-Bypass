@@ -1,0 +1,310 @@
+--[[
+    NINJA HUB — Heavy AC layer (JN HH–style patterns)
+    Standalone. Run AFTER your main script, or:
+      task.spawn(function()
+          task.wait(3)
+          loadstring(readfile("NinjaHub_HeavyAC_JNHH.lua"))() -- if saved
+      end)
+
+    Includes:
+      - LocalScript3 __index / __newindex soft block (ban/kick keys)
+      - Live named AC script disable (DescendantAdded only — no full tree scan)
+      - NetworkClient AC-named object strip
+      - Optional AC DETECT report (print + notification)
+
+    Does NOT include:
+      - full getgc ban-constant neuter (freezes many clients)
+      - silent aim / combat features
+
+    Client-only. Does NOT stop real server bans.
+    Credits patterns: JN HH lift analysis · Ninja • Girik
+]]
+
+local Players = game:GetService("Players")
+local LocalPlayer = Players.LocalPlayer
+local StarterGui = game:GetService("StarterGui")
+
+local function notify(title, text, isError)
+	pcall(function()
+		StarterGui:SetCore("SendNotification", {
+			Title = title or "Ninja Heavy AC",
+			Text = tostring(text or ""),
+			Duration = isError and 6 or 4,
+		})
+	end)
+end
+
+local function isBanKey(k)
+	local low = string.lower(tostring(k or ""))
+	return low:find("ban", 1, true)
+		or low:find("kick", 1, true)
+		or low:find("takethel", 1, true)
+		or low:find("punish", 1, true)
+		or low:find("report", 1, true)
+		or low:find("moderat", 1, true)
+		or low:find("detect", 1, true)
+		or low:find("anticheat", 1, true)
+		or low:find("exploit", 1, true)
+end
+
+local AC_NAME_TAGS = {
+	"anticheat", "anti-cheat", "anti_cheat", "anti cheat",
+	"detection", "security", "moderation",
+	"cheatdetect", "cheat_detect", "watchdog", "sentinel",
+	"takethel", "banhandler", "ban_handler", "kickhandler",
+	"integrity", "validator", "exploitdetect",
+}
+
+local function nameLooksAC(nm)
+	nm = string.lower(nm or "")
+	for i = 1, #AC_NAME_TAGS do
+		if string.find(nm, AC_NAME_TAGS[i], 1, true) then
+			return true
+		end
+	end
+	return false
+end
+
+-------------------------------------------------
+-- 1) LocalScript3 soft hooks (JN HH primary target)
+-------------------------------------------------
+local function protectLS3(ls3)
+	if not ls3 or type(hookmetamethod) ~= "function" then return end
+	pcall(function()
+		local oldIndex
+		oldIndex = hookmetamethod(ls3, "__index", newcclosure(function(self, key)
+			if isBanKey(key) then return nil end
+			return oldIndex(self, key)
+		end))
+	end)
+	pcall(function()
+		local oldNewIndex
+		oldNewIndex = hookmetamethod(ls3, "__newindex", newcclosure(function(self, key, value)
+			if isBanKey(key) then return end
+			return oldNewIndex(self, key, value)
+		end))
+	end)
+end
+
+pcall(function()
+	local rf = game:GetService("ReplicatedFirst")
+	local ls3 = rf:FindFirstChild("LocalScript3")
+	if ls3 then
+		protectLS3(ls3)
+		print("[Ninja Heavy AC] LocalScript3 protected:", ls3:GetFullName())
+	else
+		print("[Ninja Heavy AC] LocalScript3 not present yet — watching ChildAdded")
+	end
+	rf.ChildAdded:Connect(function(ch)
+		if ch.Name == "LocalScript3" then
+			task.delay(0.15, function()
+				protectLS3(ch)
+				print("[Ninja Heavy AC] Late LocalScript3 protected")
+			end)
+		end
+	end)
+end)
+
+-------------------------------------------------
+-- 2) Live named AC script disable (no full GetDescendants)
+-------------------------------------------------
+pcall(function()
+	game.DescendantAdded:Connect(function(o)
+		if o:IsA("LocalScript") or o:IsA("ModuleScript") then
+			if nameLooksAC(o.Name) then
+				pcall(function()
+					o.Disabled = true
+				end)
+			end
+		end
+	end)
+end)
+
+-- Light one-pass on common roots (children + 1 level only)
+task.spawn(function()
+	task.wait(0.25)
+	local roots = {
+		game:GetService("ReplicatedFirst"),
+		game:GetService("Players"),
+		game:GetService("StarterPlayer"),
+	}
+	for _, root in ipairs(roots) do
+		pcall(function()
+			local kids = root:GetChildren()
+			for i = 1, #kids do
+				local o = kids[i]
+				if (o:IsA("LocalScript") or o:IsA("ModuleScript")) and nameLooksAC(o.Name) then
+					pcall(function() o.Disabled = true end)
+				end
+				local ok, sub = pcall(function() return o:GetChildren() end)
+				if ok and sub then
+					for j = 1, #sub do
+						local s = sub[j]
+						if (s:IsA("LocalScript") or s:IsA("ModuleScript")) and nameLooksAC(s.Name) then
+							pcall(function() s.Disabled = true end)
+						end
+						if j % 20 == 0 then task.wait() end
+					end
+				end
+				if i % 10 == 0 then task.wait() end
+			end
+		end)
+		task.wait(0.1)
+	end
+end)
+
+-------------------------------------------------
+-- 3) NetworkClient AC object strip
+-------------------------------------------------
+pcall(function()
+	local nc = game:FindService("NetworkClient")
+	if not nc then return end
+	local function strip(ch)
+		if nameLooksAC(ch.Name) then
+			pcall(function() ch:Destroy() end)
+		end
+	end
+	for _, ch in ipairs(nc:GetChildren()) do
+		strip(ch)
+		task.wait()
+	end
+	nc.ChildAdded:Connect(strip)
+end)
+
+-------------------------------------------------
+-- 4) AC DETECT (report only — optional call)
+-------------------------------------------------
+local function scanAntiCheat()
+	local report = {
+		hasLocalScript3 = false,
+		localScript3Path = nil,
+		hasClientAlert = false,
+		acScripts = {},
+		ncObjects = {},
+		suspiciousRemotes = {},
+		otherFindings = {},
+	}
+
+	pcall(function()
+		local rf = game:GetService("ReplicatedFirst")
+		local ls3 = rf:FindFirstChild("LocalScript3")
+		if ls3 then
+			report.hasLocalScript3 = true
+			report.localScript3Path = ls3:GetFullName()
+		end
+		for _, ch in ipairs(rf:GetChildren()) do
+			if ch:IsA("LocalScript") or ch:IsA("ModuleScript") then
+				local nm = string.lower(ch.Name)
+				if nm:find("local", 1, true) or nm:find("load", 1, true) or nm:find("ac", 1, true) then
+					table.insert(report.otherFindings, "RF:" .. ch.ClassName .. " " .. ch.Name)
+				end
+			end
+		end
+	end)
+
+	pcall(function()
+		if LocalPlayer:FindFirstChild("ClientAlert") then
+			report.hasClientAlert = true
+		end
+	end)
+
+	-- shallow scan only
+	local roots = {
+		game:GetService("ReplicatedFirst"),
+		game:GetService("Players"),
+		game:GetService("StarterPlayer"),
+	}
+	for _, root in ipairs(roots) do
+		pcall(function()
+			local kids = root:GetChildren()
+			for i = 1, #kids do
+				local o = kids[i]
+				if o:IsA("LocalScript") or o:IsA("ModuleScript") or o:IsA("Script") then
+					if nameLooksAC(o.Name) then
+						table.insert(report.acScripts, o:GetFullName() .. " Disabled=" .. tostring(o.Disabled))
+					end
+				end
+				local ok, sub = pcall(function() return o:GetChildren() end)
+				if ok and sub then
+					for j = 1, #sub do
+						local s = sub[j]
+						if (s:IsA("LocalScript") or s:IsA("ModuleScript")) and nameLooksAC(s.Name) then
+							table.insert(report.acScripts, s:GetFullName() .. " Disabled=" .. tostring(s.Disabled))
+						end
+					end
+				end
+				if i % 15 == 0 then task.wait() end
+			end
+		end)
+		task.wait()
+	end
+
+	pcall(function()
+		local nc = game:FindService("NetworkClient")
+		if not nc then return end
+		for _, ch in ipairs(nc:GetChildren()) do
+			if nameLooksAC(ch.Name) then
+				table.insert(report.ncObjects, ch:GetFullName())
+			end
+		end
+	end)
+
+	pcall(function()
+		local rs = game:GetService("ReplicatedStorage")
+		local remoteTags = { "ban", "kick", "report", "anticheat", "moderation", "takethel", "punish", "detect" }
+		-- only top-level + 2 levels to avoid freeze
+		local function checkRemote(o)
+			if o:IsA("RemoteEvent") or o:IsA("RemoteFunction") or o:IsA("UnreliableRemoteEvent") then
+				local n = string.lower(o.Name)
+				for t = 1, #remoteTags do
+					if string.find(n, remoteTags[t], 1, true) then
+						table.insert(report.suspiciousRemotes, o:GetFullName())
+						break
+					end
+				end
+			end
+		end
+		for _, a in ipairs(rs:GetChildren()) do
+			checkRemote(a)
+			for _, b in ipairs(a:GetChildren()) do
+				checkRemote(b)
+				for _, c in ipairs(b:GetChildren()) do
+					checkRemote(c)
+				end
+			end
+			task.wait()
+		end
+	end)
+
+	local summary = string.format(
+		"LocalScript3=%s | AC scripts=%d | NC=%d | sus remotes=%d",
+		report.hasLocalScript3 and "YES" or "no",
+		#report.acScripts,
+		#report.ncObjects,
+		#report.suspiciousRemotes
+	)
+	print("[Ninja AC Detect] " .. summary)
+	if report.hasLocalScript3 then
+		print("[Ninja AC Detect] path:", report.localScript3Path)
+	end
+	for i = 1, math.min(#report.acScripts, 15) do
+		print("[Ninja AC Detect] SCRIPT", report.acScripts[i])
+	end
+	for i = 1, math.min(#report.suspiciousRemotes, 15) do
+		print("[Ninja AC Detect] REMOTE", report.suspiciousRemotes[i])
+	end
+	notify("AC Detect", summary, report.hasLocalScript3 or #report.acScripts > 0)
+	return report
+end
+
+-- expose for manual use
+getgenv().NinjaScanAC = scanAntiCheat
+
+-- auto detect once after a short delay (shallow — should not freeze)
+task.spawn(function()
+	task.wait(2)
+	pcall(scanAntiCheat)
+end)
+
+print("[Ninja Heavy AC] JN HH–style layer active (no getgc)")
+notify("Ninja Heavy AC", "Loaded (LocalScript3 + live disable + NC strip)", false)
